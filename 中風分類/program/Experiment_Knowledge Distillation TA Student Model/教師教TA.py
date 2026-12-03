@@ -1,9 +1,16 @@
 # -*- coding: utf-8 -*-
 """
 CT Scan Classification - Two-Stage (TA-based) Knowledge Distillation
-Teacher x2 (EfficientNetB3 EfficientNetB0) → TA (ResNet20) → Student (CNN8)
+Stage 1: Teacher1 (EfficientNetB3) + Teacher2 (EfficientNetB0) -> TA (ResNet20)
+Stage 2: TA (ResNet20) 單一來源                                -> Student (CNN8)
 任務: 3分類 (Normal / Ischemia / Hemorrhagic)
-新增信賴區間 (Wald + Wilson)
+
+修改重點（相對於「三來源同時蒸餾」版本）：
+  - Stage 2 不再讓 Teacher1 / Teacher2 / TA 同時指導 Student，
+    改為標準鏈式 TAKD：Teacher x2 -> TA -> Student，
+    Stage 2 的蒸餾來源只有 TA 一個。
+  - 保留：CNN8 架構、Linux 路徑設定、LearningRateLogger / ReduceLROnPlateau、
+    Wald + Wilson 95% 信賴區間評估。
 """
 
 # ============================================================
@@ -11,6 +18,10 @@ Teacher x2 (EfficientNetB3 EfficientNetB0) → TA (ResNet20) → Student (CNN8)
 # ============================================================
 
 import os
+os.environ["TF_XLA_FLAGS"] = "--tf_xla_auto_jit=0"
+os.environ["XLA_FLAGS"] = "--xla_gpu_cuda_data_dir=/usr/local/cuda"
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
+
 import math
 import random
 import numpy as np
@@ -19,6 +30,10 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 import tensorflow as tf
+tf.config.optimizer.set_jit(False)
+print("✓ TensorFlow:", tf.__version__)
+print("✓ XLA JIT:", tf.config.optimizer.get_jit())
+
 from tensorflow.keras import layers, models
 from tensorflow.keras.preprocessing.image import ImageDataGenerator
 from tensorflow.keras.applications.efficientnet import preprocess_input
@@ -47,9 +62,9 @@ print(f"使用裝置: {device_name if device_name else '/CPU:0'}")
 # ============================================================
 # 3. 路徑設定
 # ============================================================
-DATA_DIR      = r'archive\Brain_Stroke_CT_Dataset'
-TEACHER1_PATH = r"C:\Users\User\OneDrive\Desktop\Special Topic\result\b3_result\best_finetuned_model.keras"
-TEACHER2_PATH = r"C:\Users\User\OneDrive\Desktop\Special Topic\result\b0_result\best_finetuned_model.keras"
+DATA_DIR      = r"C:\Users\User\OneDrive\Desktop\Special Topic\archive\Brain_Stroke_CT_Dataset"
+TEACHER1_PATH = r"C:\Users\User\OneDrive\Desktop\Special Topic\result\b3_distillation_result\best_student_model.keras"
+TEACHER2_PATH = r"C:\Users\User\OneDrive\Desktop\Special Topic\result\b0_distillation_result\best_student_model.keras"
 OUTPUT_DIR    = r"C:\Users\User\OneDrive\Desktop\Special Topic\result\ta_distillation_result"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 print(f"✓ 輸出資料夾: {OUTPUT_DIR}")
@@ -139,28 +154,23 @@ def get_teacher_model(model_path):
 
 def resnet_block(x, filters, kernel_size=3, stride=1, use_shortcut=False):
     shortcut = x
-
     x = layers.Conv2D(filters, kernel_size, strides=stride,
                       padding='same', use_bias=False)(x)
     x = layers.BatchNormalization()(x)
     x = layers.ReLU()(x)
-
     x = layers.Conv2D(filters, kernel_size, strides=1,
                       padding='same', use_bias=False)(x)
     x = layers.BatchNormalization()(x)
-
     if use_shortcut or stride != 1:
         shortcut = layers.Conv2D(filters, 1, strides=stride,
                                  padding='same', use_bias=False)(shortcut)
         shortcut = layers.BatchNormalization()(shortcut)
-
     x = layers.Add()([x, shortcut])
     x = layers.ReLU()(x)
     return x
 
 def get_ta_model(input_shape=STUDENT_SIZE + (3,), num_classes=3):
     inputs = layers.Input(shape=input_shape)
-
     x = layers.Conv2D(32, 3, strides=2, padding='same', use_bias=False)(inputs)
     x = layers.BatchNormalization()(x)
     x = layers.ReLU()(x)
@@ -181,18 +191,12 @@ def get_ta_model(input_shape=STUDENT_SIZE + (3,), num_classes=3):
     x = layers.GlobalAveragePooling2D()(x)
     x = layers.Dropout(0.3)(x)
     outputs = layers.Dense(num_classes)(x)
-
     return models.Model(inputs, outputs, name='ResNet20_TA')
 
 def get_student_model(input_shape=STUDENT_SIZE + (3,), num_classes=3):
     inputs = layers.Input(shape=input_shape)
 
-    x = layers.Conv2D(16, 3, padding='same', use_bias=False)(inputs)
-    x = layers.BatchNormalization()(x)
-    x = layers.ReLU()(x)
-    x = layers.MaxPooling2D()(x)
-
-    x = layers.Conv2D(32, 3, padding='same', use_bias=False)(x)
+    x = layers.Conv2D(32, 3, padding='same', use_bias=False)(inputs)
     x = layers.BatchNormalization()(x)
     x = layers.ReLU()(x)
     x = layers.MaxPooling2D()(x)
@@ -205,12 +209,26 @@ def get_student_model(input_shape=STUDENT_SIZE + (3,), num_classes=3):
     x = layers.Conv2D(128, 3, padding='same', use_bias=False)(x)
     x = layers.BatchNormalization()(x)
     x = layers.ReLU()(x)
+    x = layers.MaxPooling2D()(x)
+
+    x = layers.Conv2D(128, 3, padding='same', use_bias=False)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.ReLU()(x)
+    x = layers.MaxPooling2D()(x)
+
+    x = layers.Conv2D(256, 3, padding='same', use_bias=False)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.ReLU()(x)
+    x = layers.MaxPooling2D()(x)
+
+    x = layers.Conv2D(512, 3, padding='same', use_bias=False)(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.ReLU()(x)
     x = layers.GlobalAveragePooling2D()(x)
 
-    x = layers.Dense(64, activation='relu')(x)
+    x = layers.Dense(128, activation='relu')(x)
     x = layers.Dropout(0.3)(x)
     outputs = layers.Dense(num_classes)(x)
-
     return models.Model(inputs, outputs, name='CNN8_Student')
 
 teacher1_model = get_teacher_model(TEACHER1_PATH)
@@ -219,7 +237,7 @@ ta_model       = get_ta_model(num_classes=num_classes)
 student_model  = get_student_model(num_classes=num_classes)
 
 # ============================================================
-# 6. 模型比較 (utils.py 對應區塊)
+# 6. 模型比較
 # ============================================================
 def compare_models(named_models):
     print("=" * 60)
@@ -244,7 +262,7 @@ compare_models({
 # 7. 知識蒸餾 Trainer 定義 (distillation.py 對應區塊)
 # ============================================================
 
-# --- Stage 1 用: 2 個 Teacher -> TA ---
+# --- Stage 1: 2 個 Teacher -> TA (不變) ---
 class MultiTeacherDistillationTrainer(tf.keras.Model):
     def __init__(self, student, teachers, teacher_weights=None):
         super().__init__()
@@ -252,17 +270,18 @@ class MultiTeacherDistillationTrainer(tf.keras.Model):
         self.teachers = teachers
         n = len(teachers)
         self.teacher_weights = teacher_weights or [1.0 / n] * n
+        self.acc_metric = tf.keras.metrics.CategoricalAccuracy(name="accuracy")
 
     def compile(self, optimizer, alpha, temperature):
-        super().compile(
-            optimizer=optimizer,
-            metrics=[tf.keras.metrics.CategoricalAccuracy(name="accuracy")],
-            run_eagerly=True
-        )
+        super().compile(optimizer=optimizer, run_eagerly=True, jit_compile=False)
         self.alpha = alpha
         self.temperature = temperature
         self.student_loss_fn = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
         self.distillation_loss_fn = tf.keras.losses.KLDivergence()
+
+    @property
+    def metrics(self):
+        return [self.acc_metric]
 
     def _ensemble_teacher_soft(self, x_t1, x_t2):
         soft = 0.0
@@ -274,63 +293,59 @@ class MultiTeacherDistillationTrainer(tf.keras.Model):
 
     def train_step(self, data):
         (x_t1, x_t2, x_student), y = data
-
         teacher_soft = self._ensemble_teacher_soft(x_t1, x_t2)
 
         with tf.GradientTape() as tape:
             student_preds = self.student(x_student, training=True)
-
             student_loss = self.student_loss_fn(y, student_preds)
-
             distillation_loss = self.distillation_loss_fn(
                 teacher_soft,
                 tf.nn.softmax(student_preds / self.temperature, axis=1)
             )
-
             loss = (self.alpha * student_loss +
                     (1 - self.alpha) * distillation_loss * (self.temperature ** 2))
 
         gradients = tape.gradient(loss, self.student.trainable_variables)
-        self.optimizer.apply_gradients(
-            zip(gradients, self.student.trainable_variables))
-        self.compiled_metrics.update_state(y, tf.nn.softmax(student_preds, axis=1))
+        self.optimizer.apply_gradients(zip(gradients, self.student.trainable_variables))
 
-        results = {m.name: m.result() for m in self.metrics}
-        results['loss'] = loss
-        return results
+        self.acc_metric.update_state(y, tf.nn.softmax(student_preds, axis=1))
+        return {"loss": loss, "accuracy": self.acc_metric.result()}
 
     def test_step(self, data):
         (x_t1, x_t2, x_student), y = data
         student_preds = self.student(x_student, training=False)
         student_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)(y, student_preds)
-        self.compiled_metrics.update_state(y, tf.nn.softmax(student_preds, axis=1))
-        results = {m.name: m.result() for m in self.metrics}
-        results['loss'] = student_loss
-        return results
+
+        self.acc_metric.update_state(y, tf.nn.softmax(student_preds, axis=1))
+        return {"loss": student_loss, "accuracy": self.acc_metric.result()}
 
     def get_config(self):
         return {}
 
 
-# --- Stage 2 用: TA -> Student (TA 和 Student 都吃 student_size，所以只取 x_student) ---
+# --- Stage 2: TA (單一來源) -> Student ---
+# 修改處：不再是 Teacher1 + Teacher2 + TA 三來源同時教 Student，
+# 而是標準鏈式 TAKD，Student 只跟 TA 學。
 class DistillationTrainer(tf.keras.Model):
     def __init__(self, student, teacher):
         super().__init__()
-        self.teacher = teacher
         self.student = student
+        self.teacher = teacher
+        self.acc_metric = tf.keras.metrics.CategoricalAccuracy(name="accuracy")
 
     def compile(self, optimizer, alpha, temperature):
-        super().compile(
-            optimizer=optimizer,
-            metrics=[tf.keras.metrics.CategoricalAccuracy(name="accuracy")],
-            run_eagerly=True
-        )
+        super().compile(optimizer=optimizer, run_eagerly=True, jit_compile=False)
         self.alpha = alpha
         self.temperature = temperature
         self.student_loss_fn = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
         self.distillation_loss_fn = tf.keras.losses.KLDivergence()
 
+    @property
+    def metrics(self):
+        return [self.acc_metric]
+
     def train_step(self, data):
+        # Stage 2 的 TA 與 Student 都吃 student_size，所以只需要 x_student
         (_x_t1, _x_t2, x_student), y = data
 
         teacher_preds = self.teacher(x_student, training=False)
@@ -339,7 +354,6 @@ class DistillationTrainer(tf.keras.Model):
             student_preds = self.student(x_student, training=True)
 
             student_loss = self.student_loss_fn(y, student_preds)
-
             distillation_loss = self.distillation_loss_fn(
                 tf.nn.softmax(teacher_preds / self.temperature, axis=1),
                 tf.nn.softmax(student_preds / self.temperature, axis=1)
@@ -349,28 +363,33 @@ class DistillationTrainer(tf.keras.Model):
                     (1 - self.alpha) * distillation_loss * (self.temperature ** 2))
 
         gradients = tape.gradient(loss, self.student.trainable_variables)
-        self.optimizer.apply_gradients(
-            zip(gradients, self.student.trainable_variables))
-        self.compiled_metrics.update_state(y, tf.nn.softmax(student_preds, axis=1))
+        self.optimizer.apply_gradients(zip(gradients, self.student.trainable_variables))
 
-        results = {m.name: m.result() for m in self.metrics}
-        results['loss'] = loss
-        return results
+        self.acc_metric.update_state(y, tf.nn.softmax(student_preds, axis=1))
+        return {
+            "loss": loss,
+            "accuracy": self.acc_metric.result(),
+            "student_loss": student_loss,
+            "kd_loss": distillation_loss,
+        }
 
     def test_step(self, data):
         (_x_t1, _x_t2, x_student), y = data
         student_preds = self.student(x_student, training=False)
         student_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)(y, student_preds)
-        self.compiled_metrics.update_state(y, tf.nn.softmax(student_preds, axis=1))
-        results = {m.name: m.result() for m in self.metrics}
-        results['loss'] = student_loss
-        return results
+
+        self.acc_metric.update_state(y, tf.nn.softmax(student_preds, axis=1))
+        return {
+            "loss": student_loss,
+            "accuracy": self.acc_metric.result(),
+        }
 
     def get_config(self):
         return {}
 
+
 # ============================================================
-# 7b. 自訂 Callback：存「內部真正的模型」權重，不是整個 Trainer 外殼
+# 7b. Callback：存「內部真正的模型」權重，不是整個 Trainer 外殼
 # ============================================================
 class SaveBestInnerModelWeights(tf.keras.callbacks.Callback):
     def __init__(self, inner_model, filepath, monitor='val_loss', mode='min'):
@@ -394,6 +413,15 @@ class SaveBestInnerModelWeights(tf.keras.callbacks.Callback):
         else:
             print(f"\nEpoch {epoch + 1}: {self.monitor} did not improve from {self.best:.5f}")
 
+class LearningRateLogger(tf.keras.callbacks.Callback):
+    def on_epoch_end(self, epoch, logs=None):
+        lr = self.model.optimizer.learning_rate
+
+        if isinstance(lr, tf.keras.optimizers.schedules.LearningRateSchedule):
+            lr = lr(self.model.optimizer.iterations)
+
+        print(f" - learning_rate: {float(lr.numpy()):.2e}")
+
 
 # ============================================================
 # 8. Stage 1 訓練: 2 個 Teacher -> TA
@@ -402,20 +430,36 @@ TEMPERATURE = 3.0
 ALPHA       = 0.7
 NUM_EPOCHS  = 50
 
+STAGE1_W_TEACHER1 = 0.6
+STAGE1_W_TEACHER2 = 0.4
+
 ta_trainer = MultiTeacherDistillationTrainer(
     student=ta_model,
     teachers=[teacher1_model, teacher2_model],
-    teacher_weights=[0.6, 0.4],
+    teacher_weights=[STAGE1_W_TEACHER1, STAGE1_W_TEACHER2],
 )
+ta_optimizer = tf.keras.optimizers.Adam(learning_rate=1e-5)
+
 ta_trainer.compile(
-    optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
+    optimizer=ta_optimizer,
     alpha=ALPHA,
     temperature=TEMPERATURE
 )
 
+ta_lr_scheduler = tf.keras.callbacks.ReduceLROnPlateau(
+    monitor='val_loss',
+    factor=0.5,
+    patience=5,
+    min_lr=1e-7,
+    verbose=1
+)
+
+ta_lr_logger = LearningRateLogger()
+
 print(f"\nStage 1 知識蒸餾配置 (Teacher x2 -> TA)：")
 print(f"  溫度參數 (Temperature): {TEMPERATURE}")
 print(f"  Alpha (Hard loss 權重): {ALPHA}")
+print(f"  Teacher 權重: Teacher1={STAGE1_W_TEACHER1}, Teacher2={STAGE1_W_TEACHER2}")
 print(f"  訓練輪數: {NUM_EPOCHS}")
 
 ta_checkpoint_cb = SaveBestInnerModelWeights(
@@ -430,7 +474,7 @@ ta_history = ta_trainer.fit(
     train_loader,
     validation_data=val_loader,
     epochs=NUM_EPOCHS,
-    callbacks=[ta_checkpoint_cb],
+    callbacks=[ta_checkpoint_cb, ta_lr_scheduler, ta_lr_logger],
     verbose=1
 )
 print("\n--- Stage 1 訓練完成 ---")
@@ -440,19 +484,40 @@ ta_model.save(os.path.join(OUTPUT_DIR, 'best_ta_model.keras'))
 print("✓ TA 模型已儲存！")
 
 # ============================================================
-# 9. Stage 2 訓練: TA -> Student (CNN8)
+# 9. Stage 2 訓練: TA (單一來源) -> Student (CNN8)
 # ============================================================
 print("\n--- 載入最佳 TA 模型，作為 Stage 2 的 teacher ---")
 best_ta_path = os.path.join(OUTPUT_DIR, 'best_ta_model.keras')
-best_ta_model = tf.keras.models.load_model(best_ta_path)
+best_ta_model = tf.keras.models.load_model(
+    best_ta_path,
+    compile=False
+)
 best_ta_model.trainable = False
 print(f"✓ 已載入最佳 TA 模型: {best_ta_path}")
 
-student_trainer = DistillationTrainer(student=student_model, teacher=best_ta_model)
+# 修改處：Stage 2 只用 TA 當 teacher，不再需要 teacher1 / teacher2 參與訓練
+student_trainer = DistillationTrainer(
+    student=student_model,
+    teacher=best_ta_model,
+)
+student_optimizer = tf.keras.optimizers.Adam(
+    learning_rate=1e-5
+)
+
 student_trainer.compile(
-    optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
+    optimizer=student_optimizer,
     alpha=ALPHA,
     temperature=TEMPERATURE
+)
+
+student_lr_logger = LearningRateLogger()
+
+student_lr_scheduler = tf.keras.callbacks.ReduceLROnPlateau(
+    monitor='val_loss',
+    factor=0.5,
+    patience=5,
+    min_lr=1e-7,
+    verbose=1
 )
 
 print(f"\nStage 2 知識蒸餾配置 (TA -> Student)：")
@@ -472,7 +537,9 @@ student_history = student_trainer.fit(
     train_loader,
     validation_data=val_loader,
     epochs=NUM_EPOCHS,
-    callbacks=[student_checkpoint_cb],
+    callbacks=[student_checkpoint_cb,
+        student_lr_scheduler,
+        student_lr_logger],
     verbose=1
 )
 print("\n--- Stage 2 訓練完成 ---")
@@ -482,19 +549,25 @@ student_model.save(os.path.join(OUTPUT_DIR, 'best_student_model.keras'))
 print("✓ 學生模型已儲存！")
 
 # ============================================================
-# 10. 繪製訓練曲線 (utils.py - plot_training_curves)
+# 10. 繪製訓練曲線
 # ============================================================
 def plot_training_curves(history, save_dir, tag):
-    acc  = history.history['accuracy']
-    loss = history.history['loss']
+    acc      = history.history['accuracy']
+    val_acc  = history.history.get('val_accuracy')
+    loss     = history.history['loss']
     val_loss = history.history['val_loss']
 
     plt.figure(figsize=(12, 5))
 
     plt.subplot(1, 2, 1)
     plt.plot(acc, label='Train Accuracy')
+    if val_acc is not None:
+        plt.plot(val_acc, label='Validation Accuracy')
+        plt.title(f'{tag} - Training and Validation Accuracy')
+    else:
+        print(f"⚠ {tag}: history 裡沒有 val_accuracy，只畫 Train Accuracy")
+        plt.title(f'{tag} - Training Accuracy')
     plt.legend(loc='lower right')
-    plt.title(f'{tag} - Training Accuracy')
     plt.xlabel('Epoch')
     plt.ylabel('Accuracy')
 
@@ -518,9 +591,18 @@ plot_training_curves(student_history, OUTPUT_DIR, tag='stage2_Student')
 # 11. 完整評估 (含 Specificity, NPV, ROC-AUC) — 針對最終 Student (CNN8)
 # ============================================================
 print("\n--- 載入最佳學生模型進行評估 ---")
-best_student_path = os.path.join(OUTPUT_DIR, 'best_student_model.keras')
-best_student = tf.keras.models.load_model(best_student_path)
+
+best_student_path = os.path.join(
+    OUTPUT_DIR,
+    'best_student_model.keras'
+)
+
+best_student = tf.keras.models.load_model(
+    best_student_path,
+    compile=False
+)
 print(f"✓ 已載入最佳學生模型: {best_student_path}")
+
 
 test_loader_t1      = test_loader.map(lambda xs, y: (xs[0], y))
 test_loader_t2      = test_loader.map(lambda xs, y: (xs[1], y))
@@ -529,35 +611,78 @@ test_loader_student = test_loader.map(lambda xs, y: (xs[2], y))
 y_true = test_labels
 n_classes = len(CLASS_NAMES)
 
-y_pred_logits = best_student.predict(test_loader_student.map(lambda x, y: x))
-y_pred_probs  = tf.nn.softmax(y_pred_logits, axis=1).numpy()
-y_pred        = np.argmax(y_pred_probs, axis=1)
+# ============================================================
+# 使用 eager mode 逐 batch 推論，避免 predict() 觸發 XLA/Triton
+# ============================================================
+print("\n--- 開始 Student 模型推論 ---")
+
+predictions = []
+
+for x_batch, _ in test_loader_student:
+    logits = best_student(x_batch, training=False)
+    predictions.append(logits.numpy())
+
+y_pred_logits = np.concatenate(predictions, axis=0)
+
+y_pred_probs = tf.nn.softmax(
+    tf.convert_to_tensor(y_pred_logits),
+    axis=1
+).numpy()
+
+y_pred = np.argmax(y_pred_probs, axis=1)
+
+print(f"✓ 推論完成，共 {len(y_pred)} 筆")
+
 
 # --- Accuracy: Teacher1 / Teacher2 / TA / Student ---
-teacher1_model.compile(optimizer='adam', loss='categorical_crossentropy', metrics=['accuracy'])
-_, teacher1_acc = teacher1_model.evaluate(test_loader_t1, verbose=0)
+teacher1_predictions = []
 
-teacher2_model.compile(optimizer='adam', loss='categorical_crossentropy', metrics=['accuracy'])
-_, teacher2_acc = teacher2_model.evaluate(test_loader_t2, verbose=0)
+for x_batch, _ in test_loader_t1:
+    logits = teacher1_model(x_batch, training=False)
+    teacher1_predictions.append(logits.numpy())
 
-best_ta_model.compile(optimizer='adam',
-                       loss=tf.keras.losses.CategoricalCrossentropy(from_logits=True),
-                       metrics=['accuracy'])
-_, ta_acc = best_ta_model.evaluate(test_loader_student, verbose=0)
+teacher1_logits = np.concatenate(teacher1_predictions, axis=0)
+teacher1_pred = np.argmax(teacher1_logits, axis=1)
 
-best_student.compile(optimizer='adam',
-                      loss=tf.keras.losses.CategoricalCrossentropy(from_logits=True),
-                      metrics=['accuracy'])
-_, student_acc = best_student.evaluate(test_loader_student, verbose=0)
+teacher1_acc = np.mean(teacher1_pred == y_true)
 
+
+teacher2_predictions = []
+
+for x_batch, _ in test_loader_t2:
+    logits = teacher2_model(x_batch, training=False)
+    teacher2_predictions.append(logits.numpy())
+
+teacher2_logits = np.concatenate(teacher2_predictions, axis=0)
+teacher2_pred = np.argmax(teacher2_logits, axis=1)
+
+teacher2_acc = np.mean(teacher2_pred == y_true)
+
+
+ta_predictions = []
+
+for x_batch, _ in test_loader_student:
+    logits = best_ta_model(x_batch, training=False)
+    ta_predictions.append(logits.numpy())
+
+ta_logits = np.concatenate(ta_predictions, axis=0)
+ta_pred = np.argmax(ta_logits, axis=1)
+
+ta_acc = np.mean(ta_pred == y_true)
+
+
+student_acc = np.mean(y_pred == y_true)
+
+# 修改處：Stage 2 的直接教學來源只有 TA，所以效能保留率改成
+# 「Student 相對 TA」，不再用「三來源中最佳者」當基準。
 print("=" * 60)
 print("最終效能比較")
 print("=" * 60)
-print(f"Teacher1 (EfficientNet) 準確率: {teacher1_acc*100:.2f}%")
-print(f"Teacher2 (EfficientNet) 準確率: {teacher2_acc*100:.2f}%")
-print(f"TA (ResNet20) 準確率:           {ta_acc*100:.2f}%")
-print(f"Student (CNN8) 準確率:          {student_acc*100:.2f}%")
-print(f"Student 相對 TA 的效能保留率:    {100 * student_acc / ta_acc:.2f}%")
+print(f"Teacher1 (EfficientNetB3) 準確率: {teacher1_acc*100:.2f}%")
+print(f"Teacher2 (EfficientNetB0) 準確率: {teacher2_acc*100:.2f}%")
+print(f"TA (ResNet20) 準確率:             {ta_acc*100:.2f}%")
+print(f"Student (CNN8) 準確率:            {student_acc*100:.2f}%")
+print(f"Student 相對 TA 的效能保留率:      {100 * student_acc / ta_acc:.2f}%")
 print("=" * 60)
 
 # --- Classification Report ---
@@ -681,8 +806,9 @@ report_lines.append(f"95% CI (Wilson): [{wilson_lower:.4f}, {wilson_upper:.4f}]"
 report_path = os.path.join(OUTPUT_DIR, 'distillation_report.txt')
 with open(report_path, 'w') as f:
     f.write("=" * 60 + "\n")
-    f.write("Two-Stage Knowledge Distillation Report\n")
-    f.write("Teacher x2 (EfficientNet) -> TA (ResNet20) -> Student (CNN8)\n")
+    f.write("Two-Stage (TA-based) Knowledge Distillation Report\n")
+    f.write("Stage 1: Teacher x2 (EfficientNet) -> TA (ResNet20)\n")
+    f.write("Stage 2: TA (ResNet20, 單一來源)   -> Student (CNN8)\n")
     f.write("=" * 60 + "\n\n")
     f.write(f"Teacher1 Accuracy: {teacher1_acc*100:.2f}%\n")
     f.write(f"Teacher2 Accuracy: {teacher2_acc*100:.2f}%\n")
